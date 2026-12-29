@@ -79,6 +79,24 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
+
+SCHEDULER ?= RR
+ifeq ($(SCHEDULER),RR)
+CFLAGS += -DSCHED_RR
+else ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DSCHED_MLFQ
+else
+$(error Error: SCHEDULER='$(SCHEDULER)' no reconocido. Valores validos: RR o MLFQ)
+endif
+
+TRACE ?= 0
+ifeq ($(TRACE),0)
+CFLAGS += -DTRACE=0
+else ifeq ($(TRACE),1)
+CFLAGS += -DTRACE=1
+else
+$(error Error: TRACE='$(TRACE)' no reconocido. Valores validos: 0 o 1)
+endif
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
@@ -151,6 +169,7 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\
+	$U/_mlfqtest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

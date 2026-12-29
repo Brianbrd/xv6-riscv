@@ -26,6 +26,181 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef SCHED_MLFQ
+#define SCHED_POLICY_NAME "MLFQ"
+#define MLFQ_NQUEUES 3
+#define MLFQ_BOOST_INTERVAL 100
+
+static const int mlfq_quantum[MLFQ_NQUEUES] = {5, 10, 15};
+
+struct mlfq_queue {
+  struct proc *head;
+  struct proc *tail;
+  int count;
+};
+
+struct boost_rec {
+  int pid;
+  short old_q;
+  short old_used;
+};
+
+static struct spinlock mlfq_lock;
+static struct mlfq_queue mlfq_q[MLFQ_NQUEUES];
+static uint mlfq_last_boost = 0;
+static struct proc *mlfq_boost_tmp[NPROC];
+#else
+#define SCHED_POLICY_NAME "RR"
+#endif
+
+// Lectura segura de ticks respetando si tickslock ya esta tomado por esta CPU.
+static uint
+read_ticks_safe(void)
+{
+  uint t;
+  push_off();
+  if (holding(&tickslock)) {
+    t = ticks;
+    pop_off();
+    return t;
+  }
+  pop_off();
+  acquire(&tickslock);
+  t = ticks;
+  release(&tickslock);
+  return t;
+}
+
+#if TRACE
+#ifdef SCHED_MLFQ
+static const char *
+qname(int q)
+{
+  if (q == 0)
+    return "Q0";
+  if (q == 1)
+    return "Q1";
+  if (q == 2)
+    return "Q2";
+  return "NA";
+}
+#endif
+
+static void
+trace_event(uint t, int pid, const char *event, const char *from,
+            const char *to, int used, const char *reason)
+{
+  printk("tick=%u policy=%s pid=%d event=%s from=%s to=%s used=%d reason=%s\n",
+         t, SCHED_POLICY_NAME, pid, event, from, to, used, reason);
+}
+#endif
+
+#ifdef SCHED_MLFQ
+static void
+mlfq_push_back_locked(struct proc *p)
+{
+  if (p->in_queue)
+    panic("mlfq_push_back: already in queue");
+  if (p->queue < 0 || p->queue >= MLFQ_NQUEUES)
+    panic("mlfq_push_back: invalid queue");
+
+  struct mlfq_queue *q = &mlfq_q[p->queue];
+  p->qnext = 0;
+  p->in_queue = 1;
+  if (q->tail == 0) {
+    q->head = p;
+    q->tail = p;
+  } else {
+    q->tail->qnext = p;
+    q->tail = p;
+  }
+  q->count++;
+}
+
+static void
+mlfq_push_front_locked(struct proc *p)
+{
+  if (p->in_queue)
+    panic("mlfq_push_front: already in queue");
+  if (p->queue < 0 || p->queue >= MLFQ_NQUEUES)
+    panic("mlfq_push_front: invalid queue");
+
+  struct mlfq_queue *q = &mlfq_q[p->queue];
+  p->qnext = q->head;
+  p->in_queue = 1;
+  q->head = p;
+  if (q->tail == 0) {
+    q->tail = p;
+  }
+  q->count++;
+}
+
+static struct proc *
+mlfq_pop_front_locked(int level)
+{
+  struct mlfq_queue *q = &mlfq_q[level];
+  struct proc *p = q->head;
+  if (p == 0)
+    return 0;
+
+  q->head = p->qnext;
+  if (q->head == 0)
+    q->tail = 0;
+  p->qnext = 0;
+  p->in_queue = 0;
+  q->count--;
+  return p;
+}
+
+static struct proc *
+mlfq_pop_highest_locked(void)
+{
+  for (int i = 0; i < MLFQ_NQUEUES; i++) {
+    if (mlfq_q[i].head != 0)
+      return mlfq_pop_front_locked(i);
+  }
+  return 0;
+}
+
+static int
+mlfq_has_higher_locked(int level)
+{
+  for (int i = 0; i < level; i++) {
+    if (mlfq_q[i].head != 0)
+      return 1;
+  }
+  return 0;
+}
+
+// Reconstruye Q0 concatenando las antiguas Q0, Q1 y Q2 en orden relativo.
+// Los procesos SLEEPING no estan en las colas y no se modifican.
+static int
+mlfq_boost_queues_locked(struct boost_rec *log)
+{
+  int n = 0;
+  for (int level = 0; level < MLFQ_NQUEUES; level++) {
+    struct proc *p;
+    while ((p = mlfq_pop_front_locked(level)) != 0) {
+      mlfq_boost_tmp[n] = p;
+      if (log) {
+        log[n].pid = p->pid;
+        log[n].old_q = (short)p->queue;
+        log[n].old_used = (short)p->ticks_used;
+      }
+      n++;
+    }
+  }
+
+  for (int i = 0; i < n; i++) {
+    struct proc *p = mlfq_boost_tmp[i];
+    p->queue = 0;
+    p->ticks_used = 0;
+    mlfq_push_back_locked(p);
+  }
+  return n;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -51,6 +226,15 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHED_MLFQ
+  initlock(&mlfq_lock, "mlfq");
+  for (int i = 0; i < MLFQ_NQUEUES; i++) {
+    mlfq_q[i].head = 0;
+    mlfq_q[i].tail = 0;
+    mlfq_q[i].count = 0;
+  }
+  mlfq_last_boost = 0;
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -124,6 +308,14 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->t_creacion = 0;
+  p->t_terminacion = 0;
+#ifdef SCHED_MLFQ
+  p->queue = 0;
+  p->ticks_used = 0;
+  p->qnext = 0;
+  p->in_queue = 0;
+#endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +359,14 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->t_creacion = 0;
+  p->t_terminacion = 0;
+#ifdef SCHED_MLFQ
+  p->queue = 0;
+  p->ticks_used = 0;
+  p->qnext = 0;
+  p->in_queue = 0;
+#endif
   p->state = UNUSED;
 }
 
@@ -225,9 +425,29 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  uint t = ticks; // main() inicializa antes de habilitar temporizador
+  p->t_creacion = t;
   p->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+  acquire(&mlfq_lock);
+  p->queue = 0;
+  p->ticks_used = 0;
+  mlfq_push_back_locked(p);
+  release(&mlfq_lock);
+#endif
+  int pid = p->pid;
 
   release(&p->lock);
+
+#if TRACE
+#ifdef SCHED_MLFQ
+  trace_event(t, pid, "CREATE", "NA", "Q0", 0, "INIT");
+#else
+  trace_event(t, pid, "CREATE", "NA", "NA", 0, "INIT");
+#endif
+#else
+  (void)pid;
+#endif
 }
 
 // Grow or shrink user memory by n bytes.
@@ -297,9 +517,26 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
+  uint t = read_ticks_safe();
   acquire(&np->lock);
+  np->t_creacion = t;
   np->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+  acquire(&mlfq_lock);
+  np->queue = 0;
+  np->ticks_used = 0;
+  mlfq_push_back_locked(np);
+  release(&mlfq_lock);
+#endif
   release(&np->lock);
+
+#if TRACE
+#ifdef SCHED_MLFQ
+  trace_event(t, pid, "CREATE", "NA", "Q0", 0, "FORK");
+#else
+  trace_event(t, pid, "CREATE", "NA", "NA", 0, "FORK");
+#endif
+#endif
 
   return pid;
 }
@@ -329,6 +566,20 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  uint t = read_ticks_safe();
+  p->t_terminacion = t;
+  uint tiempo_sistema = p->t_terminacion - p->t_creacion;
+#if TRACE
+#ifdef SCHED_MLFQ
+  trace_event(t, p->pid, "EXIT", qname(p->queue), "NA", p->ticks_used, "EXIT");
+#else
+  trace_event(t, p->pid, "EXIT", "NA", "NA", 0, "EXIT");
+#endif
+#endif
+  printk("SUMMARY policy=%s pid=%d name=%s t_creacion=%u t_terminacion=%u tiempo_sistema=%u\n",
+         SCHED_POLICY_NAME, p->pid, p->name, p->t_creacion, p->t_terminacion,
+         tiempo_sistema);
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
@@ -442,7 +693,38 @@ scheduler(void)
     intr_off();
 
     int found = 0;
+#ifdef SCHED_MLFQ
+    acquire(&mlfq_lock);
+    p = mlfq_pop_highest_locked();
+    release(&mlfq_lock);
+
+    if (p != 0) {
+#if TRACE
+      uint t = read_ticks_safe();
+#endif
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        p->state = RUNNING;
+        c->proc = p;
+#if TRACE
+        trace_event(t, p->pid, "DISPATCH", qname(p->queue), qname(p->queue),
+                    p->ticks_used, "SCHEDULE");
+#endif
+        swtch(&c->context, &p->context);
+
+        // Don't re-enable interrupts on release.
+        mycpu()->intena = 0;
+
+        c->proc = 0;
+        found = 1;
+      }
+      release(&p->lock);
+    }
+#else
     for (p = proc; p < &proc[NPROC]; p++) {
+#if TRACE
+      uint t = read_ticks_safe();
+#endif
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
@@ -450,6 +732,9 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+#if TRACE
+        trace_event(t, p->pid, "DISPATCH", "NA", "NA", 0, "SCHEDULE");
+#endif
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
@@ -462,6 +747,7 @@ scheduler(void)
       }
       release(&p->lock);
     }
+#endif
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
@@ -496,13 +782,165 @@ sched(void)
   mycpu()->intena = intena;
 }
 
+#ifdef SCHED_MLFQ
+// Manejador de tick de temporizador para MLFQ.
+// Aplica contabilizacion, boost cada 100 ticks, descenso/rotacion y desalojo.
+void
+mlfq_tick(void)
+{
+  uint now = read_ticks_safe();
+  struct proc *p = myproc();
+
+  if (p == 0) {
+#if TRACE
+    struct boost_rec boost_log[NPROC];
+    int n_boosted = 0;
+#endif
+    int did_boost = 0;
+
+    acquire(&mlfq_lock);
+    if (now >= mlfq_last_boost + MLFQ_BOOST_INTERVAL) {
+      while (now >= mlfq_last_boost + MLFQ_BOOST_INTERVAL)
+        mlfq_last_boost += MLFQ_BOOST_INTERVAL;
+      did_boost = 1;
+#if TRACE
+      n_boosted = mlfq_boost_queues_locked(boost_log);
+#else
+      mlfq_boost_queues_locked(0);
+#endif
+    }
+    release(&mlfq_lock);
+
+#if TRACE
+    if (did_boost && n_boosted > 0) {
+      for (int i = 0; i < n_boosted; i++) {
+        trace_event(now, boost_log[i].pid, "BOOST",
+                    qname(boost_log[i].old_q), "Q0",
+                    boost_log[i].old_used, "BOOST_READY");
+      }
+    }
+#else
+    (void)did_boost;
+#endif
+    return;
+  }
+
+  acquire(&p->lock);
+  if (p->state != RUNNING) {
+    release(&p->lock);
+    return;
+  }
+
+#if TRACE
+  struct boost_rec boost_log[NPROC];
+  int n_boosted = 0;
+#endif
+  int action = 0; // 0=continue, 1=boost, 2=demote, 3=rotate_q2, 4=preempt
+  int old_q = 0;
+  int new_q = 0;
+  int old_used = 0;
+
+  acquire(&mlfq_lock);
+  // 1. Contabilizar primero el tick de CPU consumido por el proceso actual.
+  p->ticks_used++;
+  old_q = p->queue;
+  old_used = p->ticks_used;
+
+  // 2. Recuperacion global cada 100 ticks (precedencia sobre vencimiento de quantum).
+  if (now >= mlfq_last_boost + MLFQ_BOOST_INTERVAL) {
+    while (now >= mlfq_last_boost + MLFQ_BOOST_INTERVAL)
+      mlfq_last_boost += MLFQ_BOOST_INTERVAL;
+#if TRACE
+    n_boosted = mlfq_boost_queues_locked(boost_log);
+#else
+    mlfq_boost_queues_locked(0);
+#endif
+    p->queue = 0;
+    p->ticks_used = 0;
+    new_q = 0;
+    mlfq_push_back_locked(p);
+    p->state = RUNNABLE;
+    action = 1;
+  } else if (p->ticks_used >= mlfq_quantum[p->queue]) {
+    // 3. Agotamiento de quantum: descenso Q0->Q1, Q1->Q2 o rotacion en Q2.
+    if (p->queue < MLFQ_NQUEUES - 1) {
+      p->queue++;
+      action = 2;
+    } else {
+      action = 3;
+    }
+    p->ticks_used = 0;
+    new_q = p->queue;
+    mlfq_push_back_locked(p);
+    p->state = RUNNABLE;
+  } else if (mlfq_has_higher_locked(p->queue)) {
+    // 4. Desalojo por mayor prioridad: conserva datos y vuelve al FRENTE de su cola.
+    new_q = p->queue;
+    mlfq_push_front_locked(p);
+    p->state = RUNNABLE;
+    action = 4;
+  }
+  release(&mlfq_lock);
+
+#if TRACE
+  if (action == 1) {
+    for (int i = 0; i < n_boosted; i++) {
+      trace_event(now, boost_log[i].pid, "BOOST",
+                  qname(boost_log[i].old_q), "Q0",
+                  boost_log[i].old_used, "BOOST_READY");
+    }
+    trace_event(now, p->pid, "BOOST", qname(old_q), "Q0", old_used, "BOOST_RUN");
+    trace_event(now, p->pid, "OUT", qname(old_q), "Q0", old_used, "BOOST");
+  } else if (action == 2) {
+    trace_event(now, p->pid, "DEMOTE", qname(old_q), qname(new_q), old_used,
+                "QUANTUM");
+  } else if (action == 3) {
+    trace_event(now, p->pid, "OUT", qname(old_q), qname(new_q), old_used,
+                "QUANTUM");
+  } else if (action == 4) {
+    trace_event(now, p->pid, "OUT", qname(old_q), qname(new_q), old_used,
+                "PREEMPT");
+  }
+#else
+  (void)old_q;
+  (void)new_q;
+  (void)old_used;
+#endif
+
+  if (action != 0) {
+    sched();
+  }
+  release(&p->lock);
+}
+#endif
+
 // Give up the CPU for one scheduling round.
 void
 yield(void)
 {
+#if TRACE
+  uint t = read_ticks_safe();
+#endif
   struct proc *p = myproc();
   acquire(&p->lock);
+#ifdef SCHED_MLFQ
+  acquire(&mlfq_lock);
+  mlfq_push_back_locked(p);
+#if TRACE
+  int q = p->queue;
+  int u = p->ticks_used;
+#endif
+  release(&mlfq_lock);
   p->state = RUNNABLE;
+#if TRACE
+  trace_event(t, p->pid, "OUT", qname(q), qname(q), u, "YIELD");
+#endif
+#else
+  p->state = RUNNABLE;
+#if TRACE
+  trace_event(t, p->pid, "OUT", "NA", "NA", 0, "TIMER");
+#endif
+#endif
   sched();
   release(&p->lock);
 }
@@ -562,10 +1000,21 @@ void
 sleep(void)
 {
   struct proc *p = myproc();
+#if TRACE
+  uint t = read_ticks_safe();
+#endif
 
   acquire(&p->lock);
   if (p->chan != 0) {
     p->state = SLEEPING;
+#if TRACE
+#ifdef SCHED_MLFQ
+    trace_event(t, p->pid, "BLOCK", qname(p->queue), qname(p->queue),
+                p->ticks_used, "SLEEP");
+#else
+    trace_event(t, p->pid, "BLOCK", "NA", "NA", 0, "SLEEP");
+#endif
+#endif
     sched();
   }
   release(&p->lock);
@@ -576,8 +1025,19 @@ void
 wakeup(void *chan)
 {
   struct proc *p;
+#if TRACE
+  uint t = read_ticks_safe();
+#endif
 
   for (p = proc; p < &proc[NPROC]; p++) {
+    int woke = 0;
+#if TRACE
+    int pid = 0;
+#ifdef SCHED_MLFQ
+    int q = 0;
+    int u = 0;
+#endif
+#endif
     acquire(&p->lock);
     if (p->chan == chan) {
       // If the process is waiting for wakeups on this channel,
@@ -585,12 +1045,36 @@ wakeup(void *chan)
       p->chan = 0;
 
       // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
+      // go to sleep, also set it back to RUNNABLE.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+        woke = 1;
+#if TRACE
+        pid = p->pid;
+#endif
+#ifdef SCHED_MLFQ
+        acquire(&mlfq_lock);
+        mlfq_push_back_locked(p);
+#if TRACE
+        q = p->queue;
+        u = p->ticks_used;
+#endif
+        release(&mlfq_lock);
+#endif
       }
     }
     release(&p->lock);
+#if TRACE
+    if (woke) {
+#ifdef SCHED_MLFQ
+      trace_event(t, pid, "WAKEUP", qname(q), qname(q), u, "WAKEUP");
+#else
+      trace_event(t, pid, "WAKEUP", "NA", "NA", 0, "WAKEUP");
+#endif
+    }
+#else
+    (void)woke;
+#endif
   }
 }
 
@@ -601,19 +1085,50 @@ int
 kkill(int pid)
 {
   struct proc *p;
+#if TRACE
+  uint t = read_ticks_safe();
+#endif
 
   if (pid == 0)
     return -1;
 
   for (p = proc; p < &proc[NPROC]; p++) {
+    int woke = 0;
+#if TRACE
+#ifdef SCHED_MLFQ
+    int q = 0;
+    int u = 0;
+#endif
+#endif
     acquire(&p->lock);
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+        woke = 1;
+#ifdef SCHED_MLFQ
+        acquire(&mlfq_lock);
+        mlfq_push_back_locked(p);
+#if TRACE
+        q = p->queue;
+        u = p->ticks_used;
+#endif
+        release(&mlfq_lock);
+#endif
       }
       release(&p->lock);
+#if TRACE
+      if (woke) {
+#ifdef SCHED_MLFQ
+        trace_event(t, pid, "WAKEUP", qname(q), qname(q), u, "KILL");
+#else
+        trace_event(t, pid, "WAKEUP", "NA", "NA", 0, "KILL");
+#endif
+      }
+#else
+      (void)woke;
+#endif
       return 0;
     }
     release(&p->lock);
@@ -697,7 +1212,11 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
+#ifdef SCHED_MLFQ
+    printk("%d %s %s Q%d used=%d", p->pid, state, p->name, p->queue, p->ticks_used);
+#else
     printk("%d %s %s", p->pid, state, p->name);
+#endif
     printk("\n");
   }
 }

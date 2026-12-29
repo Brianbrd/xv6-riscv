@@ -101,4 +101,16 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // Medicion comun de tiempo en el sistema (RR y MLFQ)
+  uint t_creacion;             // Tick en que el proceso queda creado (RUNNABLE)
+  uint t_terminacion;          // Tick al entrar a kexit()
+
+#ifdef SCHED_MLFQ
+  // Estado MLFQ (protegido por mlfq_lock / p->lock)
+  int queue;                   // Cola actual: 0 (Q0), 1 (Q1), 2 (Q2)
+  int ticks_used;              // Ticks de CPU consumidos en el nivel actual
+  struct proc *qnext;          // Siguiente proceso en la cola de listos
+  int in_queue;                // 1 si pertenece a una cola de listos
+#endif
 };
